@@ -280,12 +280,38 @@ def entry(orch, world_size):
     assert _is_collective_schedule(path, 2) is eligible
 
 
-@pytest.mark.parametrize("platform, runtime, device_gate", [
-    ("a5", "host_build_graph", True),
-    ("a5", "tensormap_and_ringbuffer", False),
-    ("a2a3", "tensormap_and_ringbuffer", False),
+@pytest.mark.parametrize("runtime_metadata", [True, False])
+def test_a5_host_graph_uses_unmodified_worker(tmp_path, runtime_metadata):
+    from golden.runner import _rank_start
+
+    if runtime_metadata:
+        chip = tmp_path / "next_levels" / "chip"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").write_text("RUNTIME_CONFIG = {'runtime': 'host_build_graph'}\n")
+    dc = types.SimpleNamespace(device_ids=[3, 1])
+    compiled = types.SimpleNamespace(_distributed_config=dc, output_dir=tmp_path)
+    factory = MagicMock()
+    distributed_runner = types.SimpleNamespace(_construct_worker=factory)
+    with (
+        patch.object(sys.modules["pypto.runtime"], "distributed_runner", distributed_runner, create=True),
+        patch("golden.runner._is_collective_schedule", return_value=True),
+        patch("golden.runner._build_rank_start_adapter") as build,
+        _rank_start(compiled, types.SimpleNamespace(platform="a5")),
+    ):
+        worker = distributed_runner._construct_worker(dc, "a5", "host_build_graph")
+        worker._start_hierarchical()
+    build.assert_not_called()
+    factory.assert_called_once_with(dc, "a5", "host_build_graph")
+    worker._ensure_comm_base.assert_not_called()
+    assert distributed_runner._construct_worker is factory
+
+
+@pytest.mark.parametrize("platform, runtime", [
+    ("a5", "tensormap_and_ringbuffer"),
+    ("a2a3", "host_build_graph"),
+    ("a2a3", "tensormap_and_ringbuffer"),
 ])
-def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, runtime, device_gate):
+def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, runtime):
     from golden.runner import _rank_start
 
     @dataclass
@@ -315,7 +341,7 @@ def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, run
     ):
         worker = distributed_runner._construct_worker(dc, platform, runtime)
         worker._start_hierarchical()
-    build.assert_called_once_with(Path("host.so"), tmp_path, device_gate=device_gate)
+    build.assert_called_once_with(Path("host.so"), tmp_path)
     factory.assert_called_once_with(dc, platform, runtime, use_direct_mpi=False)
     assert distributed_runner._construct_worker is factory
 
@@ -1417,6 +1443,32 @@ class TestRuntimeDir:
         benchmark.assert_called_once()
         assert benchmark.call_args.args[0] is compiled
 
+    def test_a5_host_graph_bench_does_not_require_barrier_eligibility(self, tmp_path, monkeypatch):
+        compiled = _artifact(tmp_path)
+        compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
+        chip = tmp_path / "next_levels" / "chip"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").write_text("RUNTIME_CONFIG = {'runtime': 'host_build_graph'}\n")
+        monkeypatch.setenv("PYPTO_BENCH", "1")
+        with (
+            patch("golden.runner._stale_cpps", return_value=[]),
+            _l3_abi_environment(),
+            patch("golden.runner._reload_from_dir", return_value=compiled),
+            patch("golden.runner._validate_compiled_spec_abi"),
+            patch("golden.runner._is_collective_schedule", return_value=False) as schedule,
+            patch("golden.runner._run_benchmark_l3") as benchmark,
+            patch("golden.runner._dispatch") as execute,
+        ):
+            result = run(
+                fn=object(), specs=[TensorSpec("x", [1], torch.float32)],
+                runtime_dir=str(tmp_path), config={"backend_type": "a5", "execution_mode": False},
+            )
+
+        assert result.passed, result.error
+        execute.assert_called_once()
+        schedule.assert_not_called()
+        benchmark.assert_called_once()
+
     def test_unsupported_multi_card_schedule_validates_without_timing(self, tmp_path, monkeypatch, capsys):
         compiled = _artifact(tmp_path)
         compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
@@ -2349,8 +2401,6 @@ class TestGeneratedCppCache:
         assert _stale_cpps(tmp_path, platform="a5sim") == [cpp]
 
     def test_relocation_keeps_generated_code_identity(self, tmp_path):
-        import shutil
-
         original = tmp_path / "original"
         kernel = self._kernel(original)
         self._config(original, [kernel])
@@ -2963,20 +3013,6 @@ class TestResidentPath:
         assert bound.arguments["return_tensors"] is True
         assert bound.arguments["constexpr"] is constexpr
         assert bound.arguments["dispatch_slots"] == 1
-
-    def test_rank_start_state_keeps_interleaved_dispatch_results_separate(self, tmp_path):
-        compiler = shutil.which("c++") or shutil.which("g++")
-        if compiler is None:
-            pytest.skip("a C++ compiler is required for the rank-start state test")
-        source = Path(__file__).with_name("rank_start_state_test.cpp")
-        executable = tmp_path / "rank_start_state_test"
-        subprocess.run(
-            [compiler, "-std=c++17", "-I", str(Path(__file__).parents[2]), str(source), "-o", str(executable)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run([str(executable)], check=True, capture_output=True, text=True)
 
     def test_resident_routes_to_l3_resident_not_single_chip(self, build_dir):
         """A resident spec dispatches via _run_l3_resident; execute_compiled never runs."""

@@ -1145,7 +1145,7 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
 _rank_start_lock = threading.RLock()
 
 
-def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) -> Path:
+def _build_rank_start_adapter(host: Path, work_dir: Path) -> Path:
     """Link against the exact host library selected by Simpler, leaving it unchanged."""
     from simpler_setup.environment import PROJECT_ROOT
 
@@ -1154,14 +1154,13 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     source = Path(__file__).with_name("rank_start.cpp")
     stamp = host.stat()
     key = hashlib.sha256(source.read_bytes())
-    key.update(source.with_name("rank_start_state.h").read_bytes())
-    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
+    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}".encode())
     target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
     if target.is_file():
         return target
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         output = Path(tmp) / target.name
-        flags = ["-std=c++17", "-shared", "-fPIC", "-O2", f"-DDEVICE_GATE={int(device_gate)}"]
+        flags = ["-std=c++17", "-shared", "-fPIC", "-O2"]
         headers = [f"-I{common}", f"-I{common / 'platform/include'}", f"-I{sdk / 'include'}"]
         libs = [f"-L{host.parent}", "-lhost_runtime", f"-L{sdk / 'lib64'}", "-lascendcl", "-ldl"]
         link = ["-Wl,-z,defs", f"-Wl,-rpath,{host.parent}"]
@@ -1171,10 +1170,15 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
 
 
 def _rank_start_supported(compiled: Any, cfg: Any) -> bool | None:
-    """Return None for single-card or simulated runs, otherwise check all-rank coverage."""
+    """Check collective coverage only for runs using the HCCL stream barrier."""
     target = getattr(compiled, "_distributed_config", None)
     if target is None or getattr(cfg, "platform", None) not in ("a5", "a2a3") or len(target.device_ids) < 2:
         return None
+    if cfg.platform == "a5":
+        # PyPTO requires a single runtime across all CHIP callables.
+        config = next(Path(compiled.output_dir).glob("next_levels/*/kernel_config.py"), None)
+        if config is not None and _artifact_runtime(config) == "host_build_graph":
+            return None
     path = Path(compiled.output_dir) / "orchestration/host_orch.py"
     return _is_collective_schedule(path, len(target.device_ids))
 
@@ -1203,27 +1207,31 @@ def _rank_start(compiled: Any, cfg: Any) -> Iterator[None]:
         started = False
 
         def construct(dc, platform, runtime_name, *args, **kwargs):
+            nonlocal started
             if dc is not target or threading.get_ident() != owner:
+                return original(dc, platform, runtime_name, *args, **kwargs)
+            # Prebuilt programs can provide their runtime only at worker construction.
+            if platform == "a5" and runtime_name == "host_build_graph":
+                started = True
                 return original(dc, platform, runtime_name, *args, **kwargs)
             # Direct MPI starts its own processes outside the local worker.
             kwargs["use_direct_mpi"] = False
             worker = original(dc, platform, runtime_name, *args, **kwargs)
-            device_gate = platform == "a5" and runtime_name == "host_build_graph"
 
             def start(*start_args, **start_kwargs):
                 nonlocal started
                 del worker._start_hierarchical
                 binaries = worker._l3_bins
-                adapter = _build_rank_start_adapter(binaries.host_path, directory, device_gate=device_gate)
+                adapter = _build_rank_start_adapter(binaries.host_path, directory)
                 worker._l3_bins = replace(binaries, host_path=adapter)
                 worker._start_hierarchical(*start_args, **start_kwargs)
                 # Simpler normally defers this until the first CommDomain.
                 # Independent per-rank workloads need the same barrier.
                 worker._ensure_comm_base()
                 started = True
-                mode = "device pre-START" if device_gate else "HCCL stream release"
                 print(
-                    f"[RUN] rank start gate: {mode}, {len(dc.device_ids)} ranks, {runtime_name}", flush=True
+                    f"[RUN] rank start gate: HCCL stream release, {len(dc.device_ids)} ranks, {runtime_name}",
+                    flush=True,
                 )
 
             worker._start_hierarchical = start
@@ -3065,8 +3073,8 @@ def _run_pipeline(
     if benchmark_enabled and _rank_start_supported(compiled, cfg) is False:
         if dispatch_slots == 2:
             return _fail("dispatch_slots=2 requires a uniform all-rank dispatch for the start gate")
-        # Keep correctness coverage for partial or dependent rank schedules,
-        # but never publish a multi-card timing without a common start.
+        # The HCCL barrier would deadlock on partial rank schedules.
+        # Keep correctness coverage without entering that timing path.
         print("[RUN] benchmark skipped: no uniform all-rank dispatch for the start gate", flush=True)
         benchmark_enabled = False
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
